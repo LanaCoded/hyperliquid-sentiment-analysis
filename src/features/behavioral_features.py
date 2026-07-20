@@ -151,7 +151,7 @@ def add_all_behavioral_features(df: pd.DataFrame,
 
 
 # Validation functions
-def validate_behavioral_features(df: pd.Datactor) -> dict:
+def validate_behavioral_features(df: pd.DataFrame) -> dict:
     """
     Validate that behavioral features were computed correctly.
 
@@ -194,8 +194,6 @@ def validate_behavioral_features(df: pd.Datactor) -> dict:
         valid_wins = (win_amt >= 0).all()
         valid_losses = (loss_amt >= 0).all()
 
-        # Check consistency: if profitable -> win_amount > 0 and loss_amount = 0
-        # Note: This assumes we're looking at individual trades, not aggregated data
         validation_results['pnl_decomposition_valid'] = valid_wins and valid_losses
 
     return validation_results

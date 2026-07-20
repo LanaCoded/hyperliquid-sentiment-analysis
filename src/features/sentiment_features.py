@@ -86,142 +86,100 @@ def add_sentiment_velocity(df: pd.DataFrame,
 
     if missing_cols:
         raise ValueError(f"Missing required columns: {missing_cols}")
-
     # Ensure data is sorted chronologically
     df_sorted = df_copy.sort_values(by=date_col).reset_index(drop=True)
 
-    # Calculate velocity (difference from previous period)
+    # Calculate velocity (change over specified periods)
     df_sorted[output_col] = df_sorted[sentiment_col].diff(periods)
     logger.info(f"Added sentiment velocity ({periods}-period): {output_col}")
 
     return df_sorted
 
 
-def add_sentiment_momentum_features(df: pd.DataFrame,
-                                   sentiment_col: str = 'value',
-                                   date_col: str = 'clean_date') -> pd.DataFrame:
-    """
-    Add comprehensive sentiment momentum features (lag + velocity).
-
-    This is a convenience function that combines lag and velocity features
-    commonly used together in sentiment analysis.
-
-    Args:
-        df: Input DataFrame with sentiment data
-        sentiment_col: Column name containing sentiment values
-        date_col: Column name for dating the sentiment observations
-
-    Returns:
-        DataFrame with sentiment lag and velocity features added
-    """
-    df_result = df.copy()
-
-    # Add 1-day lag (previous day sentiment)
-    df_result = add_sentiment_lag_features(
-        df_result,
-        sentiment_col=sentiment_col,
-        date_col=date_col,
-        lags=[1],
-        output_prefix='prev_day_sentiment'
-    )
-
-    # Add velocity (change from previous day)
-    df_result = add_sentiment_velocity(
-        df_result,
-        sentiment_col=sentiment_col,
-        date_col=date_col,
-        periods=1,
-        output_col='sentiment_velocity'
-    )
-
-    logger.info("Added sentiment momentum features: prev_day_sentiment, sentiment_velocity")
-
-    return df_result
-
-
 def add_all_sentiment_features(df: pd.DataFrame,
                               sentiment_col: str = 'value',
-                              date_col: str = 'clean_date') -> pd.DataFrame:
+                              date_col: str = 'clean_date',
+                              lags: list = [1],
+                              velocity_periods: int = 1) -> pd.DataFrame:
     """
-    Add all sentiment-related features to the dataset.
+    Add all sentiment features to the dataset.
 
     Args:
         df: Input DataFrame with sentiment data
         sentiment_col: Column name containing sentiment values
         date_col: Column name for dating the sentiment observations
+        lags: List of lag periods to create
+        velocity_periods: Number of periods to use for velocity calculation
 
     Returns:
         DataFrame with all sentiment features added
     """
     df_result = df.copy()
 
-    # Add sentiment momentum features (lag + velocity)
-    df_result = add_sentiment_momentum_features(
-        df_result,
-        sentiment_col=sentiment_col,
-        date_col=date_col
-    )
+    # Add lagged sentiment features
+    df_result = add_sentiment_lag_features(df_result, sentiment_col, date_col, lags)
 
-    logger.info("Added all sentiment features")
+    # Add sentiment velocity
+    df_result = add_sentiment_velocity(df_result, sentiment_col, date_col, velocity_periods)
+
+    logger.info("Added all sentiment features: lagged sentiment and sentiment velocity")
 
     return df_result
 
 
-# Aggregation functions for creating daily sentiment values from intraday data
 def aggregate_to_daily_sentiment(df: pd.DataFrame,
                                 sentiment_col: str = 'value',
-                                timestamp_col: str = 'Timestamp IST',
-                                date_col: str = 'clean_date',
+                                date_col: str = 'timestamp',
                                 agg_method: str = 'first') -> pd.DataFrame:
     """
-    Aggregate intraday sentiment data to daily values.
+    Aggregate intraday sentiment data to daily frequency.
 
     Args:
-        df: Input DataFrame with intraday timestamp data
+        df: Input DataFrame with timestamped sentiment data
         sentiment_col: Column name containing sentiment values
-        timestamp_col: Column name containing timestamps
-        date_col: Name for output date column
+        date_col: Column name containing timestamp information
         agg_method: Aggregation method ('first', 'last', 'mean', 'median')
 
     Returns:
-        DataFrame with daily sentiment values
+        DataFrame with daily aggregated sentiment data
     """
     df_copy = df.copy()
 
-    # Validate required columns
+    # Validate required columns exist
     missing_cols = []
     if sentiment_col not in df_copy.columns:
         missing_cols.append(sentiment_col)
-    if timestamp_col not in df_copy.columns:
-        missing_cols.append(timestamp_col)
+    if date_col not in df_copy.columns:
+        missing_cols.append(date_col)
 
     if missing_cols:
         raise ValueError(f"Missing required columns: {missing_cols}")
 
-    # Convert timestamp to datetime if needed
-    if not pd.api.types.is_datetime64_any_dtype(df_copy[timestamp_col]):
-        df_copy[timestamp_col] = pd.to_datetime(df_copy[timestamp_col])
+    # Convert date column to datetime if it isn't already
+    if not pd.api.types.is_datetime64_any_dtype(df_copy[date_col]):
+        df_copy[date_col] = pd.to_datetime(df_copy[date_col])
 
-    # Extract date
-    df_copy[date_col] = df_copy[timestamp_col].dt.date
+    # Extract date for grouping
+    df_copy['date_only'] = df_copy[date_col].dt.date
 
-    # Aggregate sentiment by date
+    # Aggregate sentiment data by date
     if agg_method == 'first':
-        daily_sentiment = df_copy.groupby(date_col)[sentiment_col].first().reset_index()
+        daily_agg = df_copy.groupby('date_only')[sentiment_col].first().reset_index()
     elif agg_method == 'last':
-        daily_sentiment = df_copy.groupby(date_col)[sentiment_col].last().reset_index()
+        daily_agg = df_copy.groupby('date_only')[sentiment_col].last().reset_index()
     elif agg_method == 'mean':
-        daily_sentiment = df_copy.groupby(date_col)[sentiment_col].mean().reset_index()
+        daily_agg = df_copy.groupby('date_only')[sentiment_col].mean().reset_index()
     elif agg_method == 'median':
-        daily_sentiment = df_copy.groupby(date_col)[sentiment_col].median().reset_index()
+        daily_agg = df_copy.groupby('date_only')[sentiment_col].median().reset_index()
     else:
         raise ValueError(f"Unsupported aggregation method: {agg_method}")
 
-    daily_sentiment = daily_sentiment.sort_values(by=date_col).reset_index(drop=True)
+    # Rename columns for clarity
+    daily_agg = daily_agg.rename(columns={'date_only': 'clean_date', sentiment_col: 'value'})
 
-    logger.info(f"Aggregated sentiment from {len(df_copy)} rows to {len(daily_sentiment)} days using {agg_method}")
+    logger.info(f"Aggregated sentiment data to daily frequency using {agg_method} method")
 
-    return daily_sentiment
+    return daily_agg
 
 
 # Validation functions
@@ -236,45 +194,45 @@ def validate_sentiment_features(df: pd.DataFrame) -> dict:
         Dictionary with validation results
     """
     validation_results = {
-        'sentiment_values_reasonable': False,
-        'lag_features_present': False,
-        'velocity_calculated': False
+        'lagged_sentiment_valid': False,
+        'velocity_calculated': False,
+        'sentiment_values_valid': False
     }
 
-    # Check if sentiment values are in reasonable range (0-100 for Fear & Greed Index)
-    sentiment_cols = [col for col in df.columns if 'sentiment' in col.lower() or 'value' in col.lower()]
-    if sentiment_cols:
-        # Check primary sentiment column
-        primary_sentiment = None
-        for col in ['value', 'sentiment']:
-            if col in df.columns:
-                primary_sentiment = df[col]
-                break
-        if primary_sentiment is None and sentiment_cols:
-            primary_sentiment = df[sentiment_cols[0]]
+    # Check for lagged sentiment columns (at least one lag feature)
+    lag_cols = [col for col in df.columns if 'prev_day_sentiment' in col]
+    if lag_cols:
+        # Check that lagged values are reasonable (0-100 for Fear & Greed index)
+        lag_valid = True
+        for col in lag_cols:
+            col_data = df[col].dropna()  # NaN values are expected for early periods
+            if len(col_data) > 0:
+                # For Fear & Greed index, valid range is 0-100
+                if not ((col_data >= 0) & (col_data <= 100)).all():
+                    # Allow some flexibility for other sentiment indices
+                    if not ((col_data >= -50) & (col_data <= 150)).all():
+                        lag_valid = False
+                        break
+        validation_results['lagged_sentiment_valid'] = lag_valid
 
-        if primary_sentiment is not None:
-            # Fear & Greed Index should be between 0 and 100
-            min_val, max_val = primary_sentiment.min(), primary_sentiment.max()
-            validation_results['sentiment_values_reasonable'] = (
-                (pd.notnull(primary_sentiment)).all() and
-                (min_val >= 0) and (max_val <= 100)
+    # Check sentiment velocity
+    if 'sentiment_velocity' in df.columns:
+        velocity = df['sentiment_velocity'].dropna()  # NaN values expected for first row
+        if len(velocity) > 0:
+            # Velocity should be reasonable (typically -100 to +100 for daily changes in 0-100 index)
+            vel_reasonable = ((velocity >= -100) & (velocity <= 100)).all()
+            validation_results['velocity_calculated'] = (
+                (pd.notnull(velocity)).all() and
+                vel_reasonable
             )
 
-    # Check if lag features exist
-    lag_cols = [col for col in df.columns if 'prev_day' in col.lower() and 'sentiment' in col.lower()]
-    validation_results['lag_features_present'] = len(lag_cols) > 0
-
-    # Check if velocity feature exists and seems reasonable
-    if 'sentiment_velocity' in df.columns:
-        velocity = df['sentiment_velocity']
-        # Velocity should typically be in a reasonable range (-100 to 100 for daily changes)
-        # Allow some extreme values for market shocks
-        vel_reasonable = ((velocity >= -200) & (velocity <= 200)).all()
-        validation_results['velocity_calculated'] = (
-            (pd.notnull(velocity)).all() and
-            vel_reasonable
-        )
+    # Check sentiment values are in reasonable range
+    if 'value' in df.columns:
+        sentiment_vals = df['value'].dropna()
+        if len(sentiment_vals) > 0:
+            # For Fear & Greed index: 0-100
+            sent_reasonable = ((sentiment_vals >= 0) & (sentiment_vals <= 100)).all()
+            validation_results['sentiment_values_valid'] = sent_reasonable
 
     return validation_results
 

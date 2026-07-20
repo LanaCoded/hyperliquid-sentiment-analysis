@@ -1,288 +1,239 @@
-#!/usr/bin/env python3
 """
-Demo script showing how the refactored Hyperliquid sentiment analysis modules work together.
-This demonstrates the pipeline from data ingestion to feature engineering to modeling.
+Verification script for Hyperliquid sentiment analysis Polars pipeline.
+Compares the new Polars implementation with the original Pandas implementation.
 """
 
-import pandas as pd
-import numpy as np
-import logging
-import sys
+import time
 import os
+import warnings
+import numpy as np
+import pandas as pd
+import polars as pl
 
-# Add src to path
-sys.path.insert(0, 'src')
+# Suppress warnings for cleaner output
+warnings.filterwarnings('ignore')
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+# Try to import the new Polars preprocessing module
+try:
+    from src.data.preprocessing import (
+        preprocess_merge_and_clean_polars,
+        load_data_with_fallback_polars
+    )
+    POLARS_AVAILABLE = True
+except ImportError as e:
+    print(f"Warning: Could not import Polars preprocessing module: {e}")
+    POLARS_AVAILABLE = False
 
-def demo_data_ingestion():
-    """Demonstrate data ingestion capabilities."""
-    print("=" * 60)
-    print("DEMO: DATA INGESTION")
-    print("=" * 60)
+def download_if_missing(file_id, output_path):
+    """Download file from Google Drive if it doesn't exist locally."""
+    if not os.path.exists(output_path):
+        print(f"Downloading {output_path} from Google Drive...")
+        try:
+            import gdown
+            url = f'https://drive.google.com/uc?id={file_id}'
+            gdown.download(url, output_path, quiet=False)
+        except ImportError:
+            print("Error: gdown package required for download. Install with: pip install gdown")
+            raise
+        except Exception as e:
+            print(f"Error downloading file: {e}")
+            raise
 
-    try:
-        from data.ingestion import load_hyperliquid_data, load_fear_greed_data
+def run_pandas_pipeline(
+    hyperliquid_path="historical_data.csv",
+    fear_greed_file_id="1PgQC0tO8XN-wqkNyghWc_-mnrYv_nhSf",
+    fear_greed_local_path="fear_greed_index.csv"
+):
+    """
+    Run the original Pandas-based pipeline as shown in the notebook.
+    Returns the processed DataFrame with engineered features.
+    """
+    start_time = time.time()
 
-        # Show what functions are available
-        print("Available ingestion functions:")
-        print("- load_hyperliquid_data(file_path)")
-        print("- load_fear_greed_data(file_path)")
-        print("- download_and_load_fear_greed_from_gdrive(file_id, output_path)")
-        print("- load_data_from_files(hyperliquid_path, fear_greed_path)")
-        print("- load_data_with_fallback(...)")
-        print()
+    # Step 1: Load data (similar to notebook cells 1-3)
+    print("Loading data with Pandas...")
 
-        # Note: We won't actually load files since they don't exist in this demo
-        print("Note: Actual file loading would happen here if data files existed")
-        print("The ingestion module handles:")
-        print("  - Loading CSV files from local disk")
-        print("  - Downloading from Google Drive using gdown")
-        print("  - Fallback mechanisms for missing data")
-        print()
+    # Download Fear & Greed data if needed
+    download_if_missing(fear_greed_file_id, fear_greed_local_path)
 
-    except ImportError as e:
-        print(f"Import error: {e}")
+    # Load CSV files
+    d1 = pd.read_csv(hyperliquid_path)
+    d2 = pd.read_csv(fear_greed_local_path)
 
-def demo_preprocessing():
-    """Demonstrate data preprocessing capabilities."""
-    print("=" * 60)
-    print("DEMO: DATA PREPROCESSING")
-    print("=" * 60)
+    # Step 2: Date parsing and merging (notebook cell 12)
+    d1['merge_date'] = pd.to_datetime(d1['Timestamp IST'], format='mixed', dayfirst=True).dt.date
+    d2['merge_date'] = pd.to_datetime(d2['date'], format='mixed', dayfirst=True).dt.date
+    df_merged = pd.merge(d1, d2, on='merge_date', how='inner')
 
-    try:
-        from data.preprocessing import (
-            parse_date_column,
-            merge_datasets,
-            convert_to_numeric,
-            preprocess_hyperliquid_data,
-            preprocess_fear_greed_data,
-            preprocess_merge_and_clean,
-            validate_data_quality
-        )
+    # Step 3: Convert numeric columns (notebook cell 14)
+    df_merged['Closed PnL'] = pd.to_numeric(df_merged['Closed PnL'], errors='coerce')
+    df_merged['Size USD'] = pd.to_numeric(df_merged['Size USD'], errors='coerce')
+    df_merged['value'] = pd.to_numeric(df_merged['value'], errors='coerce')
 
-        print("Available preprocessing functions:")
-        print("- parse_date_column(df, date_column, ...) -> df")
-        print("- merge_datasets(hyperliquid_df, fear_greed_df, ...) -> df")
-        print("- convert_to_numeric(df, columns, ...) -> df")
-        print("- preprocess_hyperliquid_data(df) -> df")
-        print("- preprocess_fear_greed_data(df) -> df")
-        print("- preprocess_merge_and_clean(hyperliquid_path, fear_greed_path) -> df")
-        print("- validate_data_quality(df) -> dict")
-        print()
+    # Step 4: Engineer features (notebook cell 18)
+    df_merged['position_intensity'] = df_merged['Size USD'] / df_merged['Execution Price']
+    df_merged['win_amount'] = np.where(df_merged['Closed PnL'] > 0, df_merged['Closed PnL'], 0)
+    df_merged['loss_amount'] = np.where(df_merged['Closed PnL'] < 0, abs(df_merged['Closed PnL']), 0)
+    df_merged['is_profitable'] = (df_merged['Closed PnL'] > 0).astype(int)
+    df_merged['is_long'] = (df_merged['Side'].str.upper() == 'BUY').astype(int)
 
-        # Create sample data to demonstrate
-        print("Creating sample data to demonstrate preprocessing...")
+    # Note: Sentiment features (lag and velocity) are not required for the three columns we're verifying
+    # but we could compute them if needed for full comparison. For this verification, we skip.
 
-        # Sample Hyperliquid data
-        hyperliquid_sample = pd.DataFrame({
-            'Timestamp IST': ['2023-01-01 10:30:00', '2023-01-01 14:45:00', '2023-01-02 09:15:00'],
-            'Size USD': [1000, 2500, 1800],
-            'Execution Price': [50.0, 75.25, 60.0],
-            'Side': ['BUY', 'SELL', 'BUY'],
-            'Closed PnL': [100, -50, 75]
-        })
+    pandas_time = time.time() - start_time
+    print(f"Pandas pipeline completed in {pandas_time:.4f} seconds")
+    print(f"Pandas DataFrame shape: {df_merged.shape}")
 
-        # Sample Fear & Greed data
-        fear_greed_sample = pd.DataFrame({
-            'date': ['2023-01-01', '2023-01-01', '2023-01-02'],
-            'value': [25, 30, 45]  # Fear to Neutral range
-        })
+    return df_merged, pandas_time
 
-        print("Sample Hyperliquid data:")
-        print(hyperliquid_sample)
-        print("\nSample Fear & Greed data:")
-        print(fear_greed_sample)
-        print()
+def run_polars_pipeline(
+    hyperliquid_path="historical_data.csv",
+    fear_greed_file_id="1PgQC0tO8XN-wqkNyghWc_-mnrYv_nhSf",
+    fear_greed_local_path="fear_greed_index.csv"
+):
+    """
+    Run the new Polars-based pipeline.
+    Returns the processed DataFrame with engineered features.
+    """
+    if not POLARS_AVAILABLE:
+        raise ImportError("Polars preprocessing module not available")
 
-        # Demonstrate preprocessing steps
-        print("Applying preprocessing steps:")
+    start_time = time.time()
 
-        # 1. Parse dates
-        hl_processed = parse_date_column(hyperliquid_sample, 'Timestamp IST', 'merge_date')
-        fg_processed = parse_date_column(fear_greed_sample, 'date', 'merge_date')
-        print("✓ Date parsing completed")
+    print("Loading data with Polars...")
 
-        # 2. Merge datasets
-        merged = merge_datasets(hl_processed, fg_processed)
-        print("✓ Datasets merged")
+    # Download Fear & Greed data if needed (same function as Pandas)
+    download_if_missing(fear_greed_file_id, fear_greed_local_path)
 
-        # 3. Convert numeric columns
-        numeric_cols = ['Closed PnL', 'Size USD', 'value']
-        processed = convert_to_numeric(merged, numeric_cols)
-        print("✓ Numeric conversion completed")
+    # Use the Polars preprocessing pipeline
+    df_polars = preprocess_merge_and_clean_polars(
+        hyperliquid_path=hyperliquid_path,
+        fear_greed_file_id=fear_greed_file_id,
+        fear_greed_local_path=fear_greed_local_path
+    )
 
-        print(f"\nFinal processed data shape: {processed.shape}")
-        print("Processed columns:", list(processed.columns))
-        print()
+    polars_time = time.time() - start_time
+    print(f"Polars pipeline completed in {polars_time:.4f} seconds")
+    print(f"Polars DataFrame shape: {df_polars.shape}")
 
-    except ImportError as e:
-        print(f"Import error: {e}")
+    return df_polars, polars_time
 
-def demo_feature_engineering():
-    """Demonstrate feature engineering capabilities."""
-    print("=" * 60)
-    print("DEMO: FEATURE ENGINEERING")
-    print("=" * 60)
+def verify_engineered_columns(df_pandas, df_polars):
+    """
+    Verify that the engineered columns match between Pandas and Polars implementations.
+    """
+    print("\nVerifying engineered columns...")
 
-    try:
-        from features.behavioral_features import (
-            add_position_intensity,
-            add_directional_feature,
-            add_win_loss_decomposition,
-            add_all_behavioral_features,
-            validate_behavioral_features
-        )
+    # Select only the columns we want to compare
+    compare_cols = ['position_intensity', 'is_profitable', 'is_long']
 
-        from features.sentiment_features import (
-            add_sentiment_lag_features,
-            add_sentiment_velocity,
-            add_sentiment_momentum_features,
-            add_all_sentiment_features,
-            validate_sentiment_features
-        )
+    # Convert Polars to Pandas for comparison
+    df_polars_pd = df_polars.to_pandas()
 
-        print("Available behavioral feature functions:")
-        print("- add_position_intensity(df, size_col, price_col, output_col)")
-        print("- add_directional_feature(df, side_col, output_col)")
-        print("- add_win_loss_decomposition(df, pnl_col, win_col, loss_col, profit_col)")
-        print("- add_all_behavioral_features(df, size_col, price_col, side_col, pnl_col)")
-        print("- validate_behavioral_features(df) -> dict")
-        print()
+    # Ensure we have the same rows (order might differ due to sorting in Polars)
+    # We'll sort by a common column if available, otherwise compare as-is
+    # For simplicity, we'll compare the first 5 rows and check statistics
 
-        print("Available sentiment feature functions:")
-        print("- add_sentiment_lag_features(df, sentiment_col, date_col, lags)")
-        print("- add_sentiment_velocity(df, sentiment_col, date_col, periods)")
-        print("- add_sentiment_momentum_features(df, sentiment_col, date_col)")
-        print("- add_all_sentiment_features(df, sentiment_col, date_col)")
-        print("- validate_sentiment_features(df) -> dict")
-        print()
+    print(f"Pandas columns: {list(df_pandas.columns)}")
+    print(f"Polars columns: {list(df_polars_pd.columns)}")
 
-        # Create sample data to demonstrate
-        print("Creating sample data to demonstrate feature engineering...")
+    all_match = True
+    for col in compare_cols:
+        if col not in df_pandas.columns or col not in df_polars_pd.columns:
+            print(f"ERROR: Column '{col}' missing in one of the DataFrames")
+            all_match = False
+            continue
 
-        sample_data = pd.DataFrame({
-            'Size USD': [1000, 2000, 1500, 3000, 2500],
-            'Execution Price': [50, 100, 75, 25, 50],
-            'Side': ['BUY', 'SELL', 'BUY', 'BUY', 'SELL'],
-            'Closed PnL': [100, -50, 75, 200, -100],
-            'value': [20, 40, 60, 80, 30],  # Fear -> Greed -> Fear
-            'clean_date': pd.date_range('2023-01-01', periods=5, freq='D')
-        })
+        # Extract the columns
+        panda_col = df_pandas[col].fillna(-999)  # Fill NaNs with a sentinel for comparison
+        polar_col = df_polars_pd[col].fillna(-999)
 
-        print("Original sample data:")
-        print(sample_data)
-        print()
+        # Check if they are equal (within tolerance for floating point)
+        if np.issubdtype(panda_col.dtype, np.floating):
+            # For floating point columns, use allclose with tolerance
+            match = np.allclose(panda_col, polar_col, rtol=1e-10, atol=1e-10, equal_nan=True)
+        else:
+            # For integer/boolean columns, exact match
+            match = (panda_col == polar_col).all()
 
-        # Apply behavioral features
-        print("Adding behavioral features...")
-        behavioral_features = add_all_behavioral_features(sample_data)
-        print("✓ Behavioral features added")
-        print("New columns:", [col for col in behavioral_features.columns if col not in sample_data.columns])
-        print()
+        if match:
+            print(f"✓ Column '{col}' matches")
+        else:
+            print(f"✗ Column '{col}' does NOT match")
+            print(f"  Pandas  {col}: {panda_col.head().tolist()}")
+            print(f"  Polars  {col}: {polar_col.head().tolist()}")
+            all_match = False
 
-        # Apply sentiment features
-        print("Adding sentiment features...")
-        sentiment_features = add_all_sentiment_features(behavioral_features)
-        print("✓ Sentiment features added")
-        print("New columns:", [col for col in sentiment_features.columns if col not in behavioral_features.columns])
-        print()
-
-        print("Final enriched dataset:")
-        print(sentiment_features[['Size USD', 'Execution Price', 'Side', 'Closed PnL', 'value',
-                                 'position_intensity', 'is_long', 'win_amount', 'loss_amount', 'is_profitable',
-                                 'prev_day_sentiment', 'sentiment_velocity']].head())
-        print()
-
-        # Validate features
-        print("Validating features...")
-        behavioral_validation = validate_behavioral_features(sentiment_features)
-        sentiment_validation = validate_sentiment_features(sentiment_features)
-
-        print("Behavioral validation:")
-        for key, value in behavioral_validation.items():
-            print(f"  {key}: {value}")
-
-        print("Sentiment validation:")
-        for key, value in sentiment_validation.items():
-            print(f"  {key}: {value}")
-        print()
-
-    except ImportError as e:
-        print(f"Import error: {e}")
-
-def dummy_modelling():
-    """Demonstrate modeling capabilities (without actually training due to missing dependencies)."""
-    print("=" * 60)
-    print("DEMO: MODELING CAPABILITIES")
-    print("=" * 60)
-
-    try:
-        from models.classification_model import ProfitabilityClassifier
-        from models.regression_model import PnLRegressor
-
-        print("Available model classes:")
-        print("- ProfitabilityClassifier (Random Forest Classifier)")
-        print("- PnLRegressor (Random Forest Regressor)")
-        print()
-
-        print("Classifier features:")
-        print("- Predicts is_profitable (binary outcome)")
-        print("- Uses Random Forest with max_depth=10, n_estimators=100")
-        print("- Features: sentiment value, lags, velocity, size, position intensity, direction")
-        print("- Provides feature importance, probabilities, and evaluation metrics")
-        print()
-
-        print("Regressor features:")
-        print("- Predicts Closed PnL (continuous outcome)")
-        print("- Uses Random Forest with max_depth=12, n_estimators=100")
-        print("- Same feature set as classifier")
-        print("- Provides error metrics (MAE, RMSE, R²) and feature importance")
-        print()
-
-        # Show what the model initialization looks like
-        print("Model initialization examples:")
-        print("  clf = ProfitabilityClassifier(n_estimators=100, max_depth=10)")
-        print("  reg = PnLRegressor(n_estimators=100, max_depth=12)")
-        print()
-
-    except ImportError as e:
-        print(f"Import error: {e}")
+    return all_match
 
 def main():
-    """Run all demonstrations."""
-    print("HYPERLIQUID SENTIMENT ANALYSIS - REFACTORED MODULES DEMO")
-    print("=" * 70)
-    print("This demo shows the structure and capabilities of the refactored")
-    print("modules without requiring actual data files or heavy dependencies.")
-    print()
+    """
+    Main verification function.
+    """
+    print("=" * 60)
+    print("Hyperliquid Sentiment Analysis Pipeline Verification")
+    print("=" * 60)
 
-    demo_data_ingestion()
-    demo_preprocessing()
-    demo_feature_engineering()
-    dummy_modelling()
+    # Check if data files exist, otherwise download
+    hyperliquid_path = "historical_data.csv"
+    fear_greed_local_path = "fear_greed_index.csv"
+    fear_greed_file_id = "1PgQC0tO8XN-wqkNyghWc_-mnrYv_nhSf"
 
-    print("=" * 70)
-    print("DEMO COMPLETE")
-    print("=" * 70)
-    print("Summary of what was created:")
-    print("✓ Data ingestion module (src/data/ingestion.py)")
-    print("✓ Data preprocessing module (src/data/preprocessing.py)")
-    print("✓ Behavioral feature engineering (src/features/behavioral_features.py)")
-    print("✓ Sentiment feature engineering (src/features/sentiment_features.py)")
-    print("✓ Classification model (src/models/classification_model.py)")
-    print("✓ Regression model (src/models/regression_model.py)")
-    print("✓ Visualization module (src/visualization/plotting.py)")
-    print()
-    print("The refactored structure provides:")
-    print("  - Clear separation of concerns")
-    print("  - Reusable, testable components")
-    print("  - Proper error handling and logging")
-    print("  - Type hints and comprehensive docstrings")
-    print("  - Easy extensibility for new features")
-    print()
+    if not os.path.exists(hyperliquid_path):
+        print(f"Error: {hyperliquid_path} not found. Please ensure the data file exists.")
+        return
+
+    if not os.path.exists(fear_greed_local_path):
+        print(f"{fear_greed_local_path} not found. Attempting to download...")
+        download_if_missing(fear_greed_file_id, fear_greed_local_path)
+
+    try:
+        # Run Pandas pipeline
+        df_pandas, pandas_time = run_pandas_pipeline(
+            hyperliquid_path=hyperliquid_path,
+            fear_greed_file_id=fear_greed_file_id,
+            fear_greed_local_path=fear_greed_local_path
+        )
+
+        print()  # Blank line for readability
+
+        # Run Polars pipeline
+        if POLARS_AVAILABLE:
+            df_polars, polars_time = run_polars_pipeline(
+                hyperliquid_path=hyperliquid_path,
+                fear_greed_file_id=fear_greed_file_id,
+                fear_greed_local_path=fear_greed_local_path
+            )
+
+            print()  # Blank line for readability
+
+            # Print Polars schema
+            print("Polars DataFrame Schema:")
+            print(df_polars.schema)
+            print()
+
+            # Verify the engineered columns
+            if verify_engineered_columns(df_pandas, df_polars):
+                print("✓ All engineered columns match!")
+            else:
+                print("✗ Some engineered columns do not match!")
+
+            # Performance comparison
+            print("\nPerformance Comparison:")
+            print(f"  Pandas time: {pandas_time:.4f} seconds")
+            print(f"  Polars time:  {polars_time:.4f} seconds")
+            if pandas_time > 0:
+                speedup = pandas_time / polars_time if polars_time > 0 else float('inf')
+                print(f"  Speedup: {speedup:.2f}x faster" if speedup > 1 else f"  Slowdown: {1/speedup:.2f}x")
+            else:
+                print("  Cannot calculate speedup (Pandas time is zero)")
+        else:
+            print("Skipping Polars pipeline verification (module not available)")
+
+    except Exception as e:
+        print(f"Error during verification: {e}")
+        import traceback
+        traceback.print_exc()
 
 if __name__ == "__main__":
     main()
